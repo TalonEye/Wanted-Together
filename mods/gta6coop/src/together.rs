@@ -64,6 +64,8 @@ struct Sent {
 struct Incoming {
     id: u32,
     pos: [f32; 3],
+    /// They are to be in the story's place there, not beside someone.
+    story: bool,
     at: Instant,
 }
 
@@ -243,6 +245,29 @@ fn teleport(m: &Mod, f: &Frame, to: [f32; 3]) -> Result<String, &'static str> {
     Ok(format!("moved from {} to {} ({which})", from.map_or("?".into(), debug::v), debug::a3(to)))
 }
 
+/// Whether a call to the story's scene is not for this player: their own
+/// game runs the same mission (`both`) while the host watches (`theirs`).
+/// After it, a call is to the ped they play, which may be elsewhere.
+fn has_scene_itself(both: bool, theirs: bool) -> bool {
+    both && theirs
+}
+
+/// Whether an ask is answered yes without a question: one for the story, to
+/// a player who agreed to that in their own game ([`Frame::joins`]). `story`
+/// comes from the other player, so it is never enough.
+fn yes_unasked(story: bool, joins: bool) -> bool {
+    story && joins
+}
+
+/// Puts this player at `to` itself, where the other player or the story's
+/// ped stood; a line for the log.
+fn place(m: &Mod, f: &Frame, to: [f32; 3]) -> Result<String, &'static str> {
+    let me = f.me.ok_or("you are not in the world yet")?;
+    let from = world::coords(m, me);
+    game::teleport(m, me, vec(to)).ok_or("the game did not move you")?;
+    Ok(format!("moved from {} to {} (the spot itself)", from.map_or("?".into(), debug::v), debug::a3(to)))
+}
+
 impl Together {
     /// Sends the queued "bring my partner here".
     fn send_bring(&mut self, m: &Mod, f: &Frame) {
@@ -257,7 +282,7 @@ impl Together {
             m.notify("co-op: you are not in the world yet", 3000);
             return;
         };
-        match f.session.send_ask(Ask::BringYou { pos }) {
+        match f.session.send_ask(Ask::BringYou { pos, story: false }) {
             Some(id) => {
                 self.counts.asks_sent += 1;
                 self.sent = Some(Sent { id, at: Instant::now() });
@@ -283,8 +308,14 @@ impl Together {
                 dlog!(Info, "together", "ask #{} from {name}: refused, {why}", ask.id);
                 m.notify(&format!("co-op: you cannot go to {name}: {why}. Told them no."), 5000);
             } else {
-                let to = arrive_at(ask.pos, my_pos(m, f));
-                match teleport(m, f, to) {
+                let moved = if ask.story {
+                    // Right there: a mission starts for who stands in its
+                    // spot, and 3 m off it did not (2026-12-24).
+                    place(m, f, ask.pos)
+                } else {
+                    teleport(m, f, arrive_at(ask.pos, my_pos(m, f)))
+                };
+                match moved {
                     Ok(line) => {
                         self.counts.accepted += 1;
                         dlog!(Info, "together", "ask #{} from {name}: accepted, {line}", ask.id);
@@ -462,14 +493,30 @@ impl Feature for Together {
     fn on_event(&mut self, m: &Mod, f: &Frame, e: &Event) {
         let name = &f.partner.name;
         match e {
-            Event::Asked { id, ask: Ask::BringYou { pos } } => {
+            Event::Asked { id, ask: Ask::BringYou { pos, story } } => {
                 self.counts.asks_received += 1;
                 if let Some(old) = self.incoming.take() {
                     dlog!(Info, "together", "ask #{} from {name} replaced by #{id}: no to the old one", old.id);
                     f.session.send_answer(old.id, false);
                 }
                 dlog!(Info, "together", "{name} asks this player to come to {} (ask #{id})", debug::a3(*pos));
-                self.incoming = Some(Incoming { id: *id, pos: *pos, at: Instant::now() });
+                if *story && has_scene_itself(crate::missions::both(), f.them.is_some_and(|s| s.scene)) {
+                    // The window of 2026-12-24: called over to see what
+                    // their own game was showing them, away from where it
+                    // wanted them.
+                    dlog!(Info, "together", "ask #{id}: no, this game runs the mission too and shows its scene itself");
+                    self.counts.declined += 1;
+                    f.session.send_answer(*id, false);
+                    return;
+                }
+                self.incoming = Some(Incoming { id: *id, pos: *pos, story: *story, at: Instant::now() });
+                if yes_unasked(*story, f.joins) {
+                    // The host's story has a ped of this player's character
+                    // there: no question, the player becomes it.
+                    dlog!(Info, "together", "ask #{id} is for the story's ped: yes without asking");
+                    m.notify("co-op: joining your partner's mission", 4000);
+                    self.want_answer = Some(true);
+                }
             }
             Event::Answered { to, yes } if self.sent.as_ref().is_some_and(|s| s.id == *to) => {
                 self.sent = None;
@@ -552,6 +599,13 @@ impl Feature for Together {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_story_ask_moves_nobody_who_did_not_agree() {
+        assert!(!yes_unasked(true, false), "the usual question is asked");
+        assert!(!yes_unasked(false, true), "an ordinary ask is always a question");
+        assert!(yes_unasked(true, true));
+    }
 
     fn fit() -> CatchUp {
         CatchUp { enabled: true, distance: 250.0, ..CatchUp::default() }
@@ -655,7 +709,7 @@ mod tests {
         assert!(t.command(&["bring"]).is_some_and(|r| r.is_ok()));
         assert!(t.want_bring);
         assert!(t.command(&["other"]).is_none());
-        t.incoming = Some(Incoming { id: 1, pos: [0.0; 3], at: Instant::now() });
+        t.incoming = Some(Incoming { id: 1, pos: [0.0; 3], story: false, at: Instant::now() });
         assert!(t.command(&["accept"]).is_some_and(|r| r.is_ok()));
         assert_eq!(t.want_answer, Some(true));
     }

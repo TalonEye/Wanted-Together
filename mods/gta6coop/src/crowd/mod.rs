@@ -62,6 +62,8 @@ const NATIVES: &[(&str, u64)] = &[
         "_SET_VEHICLE_DENSITY_MULTIPLIER_CAP",
         n::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP,
     ),
+    ("SET_ALL_VEHICLE_GENERATORS_ACTIVE", n::SET_ALL_VEHICLE_GENERATORS_ACTIVE),
+    ("SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA", n::SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA),
     ("SET_CREATE_RANDOM_COPS", n::SET_CREATE_RANDOM_COPS),
     ("SET_RANDOM_TRAINS", n::SET_RANDOM_TRAINS),
     ("SET_RANDOM_BOATS", n::SET_RANDOM_BOATS),
@@ -601,6 +603,10 @@ struct Counts {
     found_far: u64,
     /// Times one of this game's street was left alone while in sight.
     waited_in_sight: u64,
+    /// Own ones hidden for a copy to stand there, and copies not made as
+    /// one there had to stay.
+    made_room: u64,
+    no_room: u64,
     bubble_in: u64,
     bubble_out: u64,
     /// Host: targets read and mapped; peds sent with a task; vehicles sent
@@ -628,6 +634,8 @@ pub struct Crowd {
     /// This player's switch: on the host, whether its street is sent; on
     /// the guest, whether the host's is shown.
     on: bool,
+    /// On the guest, from `lib.rs`: this game runs the host's mission too.
+    pub same_mission: bool,
     host: Host,
     copies: HashMap<u16, Mirror>,
     orphans: Vec<Orphan>,
@@ -712,6 +720,7 @@ impl Default for Crowd {
             warm: 0,
             protagonists_capped: false,
             parts: Parts::default(),
+            same_mission: false,
             trials: Trials::default(),
         }
     }
@@ -935,7 +944,7 @@ impl Feature for Crowd {
             .filter(|c| c.vehicle() && c.have().is_some())
             .count();
         format!(
-            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {} ({} left to the host's own blast or fire), own street hidden {} ({} found round peds further out, {} waits while in sight), street entered {} left {}; aims: {} targets sent, {} faced, {} shots drawn ({} at this player, hurting), tasks {} sent {} given, cars {} marked {} changed, reads put off {} looks {} tasks; parts {}{}",
+            "sharing {}; host: {} sent in {} rounds (last {}, {} followed), hits taken {}; guest: copies {peds} peds {cars} vehicles of {} heard, made {}, failed {}, removed {}, remodelled {}, remade {}, lost {}, killed {}, snaps {}, hits sent {} ({} left to the host's own blast or fire), own street hidden {} ({} found round peds further out, {} waits while in sight, {} out of a copy's way, {} spots left to them), street entered {} left {}; aims: {} targets sent, {} faced, {} shots drawn ({} at this player, hurting), tasks {} sent {} given, cars {} marked {} changed, reads put off {} looks {} tasks; parts {}{}",
             if self.on { "on" } else { "off" },
             c.sent,
             c.rounds,
@@ -956,6 +965,8 @@ impl Feature for Crowd {
             c.cleared,
             c.found_far,
             c.waited_in_sight,
+            c.made_room,
+            c.no_room,
             c.bubble_in,
             c.bubble_out,
             c.targets,

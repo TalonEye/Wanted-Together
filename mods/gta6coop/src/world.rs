@@ -84,6 +84,7 @@ pub const NATIVES: &[(&str, u64)] = &[
     ("SET_ENTITY_VISIBLE", n::SET_ENTITY_VISIBLE),
     ("SET_PED_FLEE_ATTRIBUTES", n::SET_PED_FLEE_ATTRIBUTES),
     ("SET_PED_INTO_VEHICLE", n::SET_PED_INTO_VEHICLE),
+    ("CLEAR_PED_TASKS", n::CLEAR_PED_TASKS),
     ("SET_PED_KEEP_TASK", n::SET_PED_KEEP_TASK),
     ("TASK_GO_STRAIGHT_TO_COORD", n::TASK_GO_STRAIGHT_TO_COORD),
     ("_SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET", n::_SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET),
@@ -456,6 +457,17 @@ pub const GROUND_FROM_M: f32 = 3.0;
 /// Ends `ped`'s tasks at once (`CLEAR_PED_TASKS_IMMEDIATELY`).
 pub fn stop(m: &Mod, ped: Guid) {
     nat!(m, CLEAR_PED_TASKS_IMMEDIATELY, &Args::new().guid(ped).bool(false).bool(true));
+}
+
+/// Has `ped` stand where it is until told otherwise.
+pub fn stand_still(m: &Mod, ped: Guid) {
+    nat!(m, TASK_STAND_STILL, &Args::new().guid(ped).int(-1));
+}
+
+/// Has `ped` leave off what it is doing without a jump in how it moves
+/// (unlike [`stop`]).
+pub fn ease_off(m: &Mod, ped: Guid) {
+    nat!(m, CLEAR_PED_TASKS, &Args::new().guid(ped).bool(true).int(0));
 }
 
 /// Moves `entity` without ground adjustment, keeping its tasks, and turns
@@ -1043,6 +1055,15 @@ pub fn add_blip(m: &Mod, at: Vector3, blue: bool) -> Option<i32> {
         nat!(m, BLIP_ADD_MODIFIER, &Args::new().int(h).int(BLIP_LOOK as i32));
     }
     Some(h)
+}
+
+/// `joaat("BLIP_STYLE_OBJECTIVE")`: what the story's scripts mark their own
+/// targets with, on the map and the compass.
+const BLIP_STYLE_OBJECTIVE: u32 = 0x1857_a152;
+
+pub fn add_objective_blip(m: &Mod, at: Vector3) -> Option<i32> {
+    let h = nat!(m, BLIP_ADD_FOR_COORDS, &Args::new().int(BLIP_STYLE_OBJECTIVE as i32).vector(at))?.int();
+    (h != 0 && blip_exists(m, h)).then_some(h)
 }
 
 pub fn blip_exists(m: &Mod, handle: i32) -> bool {

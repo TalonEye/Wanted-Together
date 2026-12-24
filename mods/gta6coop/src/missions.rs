@@ -186,6 +186,17 @@ pub fn mission() -> Option<u32> {
     Some(MISSION.load(Ordering::Relaxed)).filter(|&h| h != 0)
 }
 
+/// On the guest: this game runs the mission the host's runs.
+static BOTH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_both(both: bool) {
+    BOTH.store(both, Ordering::Relaxed);
+}
+
+pub fn both() -> bool {
+    BOTH.load(Ordering::Relaxed)
+}
+
 /// The running mission's name in the list, "" when it has none (or none runs).
 pub fn mission_name() -> String {
     MISSION_NAME.lock().unwrap_or_else(PoisonError::into_inner).clone()

@@ -176,6 +176,14 @@ pub enum Event {
         outcome: Outcome,
         reason: String,
     },
+    /// On the guest: the host's player did something for a mission (see
+    /// [`Session::send_step`]).
+    Step {
+        script: u32,
+        spot: u32,
+        action: u32,
+        pos: [f32; 3],
+    },
     /// The partner sent a log: `missing` parts never came (filled with a
     /// note in `bytes`).
     LogReceived {
@@ -957,6 +965,12 @@ impl Session {
             })
     }
 
+    /// On the host: the player did `action` at the spot named `spot`, at
+    /// `pos`, for mission `script`: its copy in the guest's game is to go on.
+    pub fn send_step(&self, script: u32, spot: u32, action: u32, pos: [f32; 3]) -> bool {
+        self.hosting && crate::sane_step(script, pos) && self.send_once(&Msg::Step { id: self.next_id(), script, spot, action, pos })
+    }
+
     /// On the host: mission `script` ended, with its guessed `outcome` and why.
     pub fn send_mission_end(&self, script: u32, outcome: Outcome, reason: &str) -> bool {
         self.hosting
@@ -1203,6 +1217,7 @@ fn kind(msg: &Msg) -> &'static str {
         Msg::SaveDone { .. } => "save done",
         Msg::MissionStart { .. } => "mission start",
         Msg::MissionEnd { .. } => "mission end",
+        Msg::Step { .. } => "step",
         Msg::MissionBlips { .. } => "mission blips",
         Msg::LogPart { .. } => "log part",
         Msg::Props { .. } => "props",
@@ -1591,6 +1606,7 @@ impl Link {
             | Msg::SaveChunk { .. }
             | Msg::MissionStart { .. }
             | Msg::MissionEnd { .. }
+            | Msg::Step { .. }
             | Msg::MissionBlips { .. }) => {
                 s.trace(format!(
                     "ignored a {} from the guest: only a host sends those",
@@ -1671,7 +1687,7 @@ impl Link {
                     | Msg::Signal { .. }
                     | Msg::Give { .. }
                     | Msg::Test { .. }) => take_once(&mut s, once),
-                    once @ (Msg::SaveOffer { .. } | Msg::MissionStart { .. } | Msg::MissionEnd { .. }) => take_once(&mut s, once),
+                    once @ (Msg::SaveOffer { .. } | Msg::MissionStart { .. } | Msg::MissionEnd { .. } | Msg::Step { .. }) => take_once(&mut s, once),
                     Msg::MissionBlips { round, blips } => take_mission_blips(&mut s, round, blips),
                     Msg::Ents { round, ents } => take_ents(&mut s, round, ents),
                     Msg::Props { round, props } => take_props(&mut s, round, props),
@@ -1940,6 +1956,7 @@ fn take_once(s: &mut Shared, msg: Msg) {
         Msg::MissionEnd { id, script, outcome, reason } if script != 0 => {
             (13, id, Event::MissionEnded { script, outcome, reason: clean_mission_reason(&reason) })
         }
+        Msg::Step { id, script, spot, action, pos } if crate::sane_step(script, pos) => (14, id, Event::Step { script, spot, action, pos }),
         // Kinds from 20 up: room below for other one-offs.
         Msg::Boom { id, boom } if boom.is_sane() => (20, id, Event::Boom(boom)),
         Msg::Collect { id, prop } if prop != 0 => (21, id, Event::Collected { prop }),

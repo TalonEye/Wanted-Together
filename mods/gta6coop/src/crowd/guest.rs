@@ -59,6 +59,14 @@ const MISSING_GRACE: Duration = Duration::from_secs(2);
 /// its copies wait rather than being dropped one by one.
 const HOST_QUIET: Duration = Duration::from_secs(1);
 const FIND_RADIUS: f32 = 4.0;
+/// Two cars, or two people, nearer to each other than this stand in one
+/// another.
+const CAR_ROOM_M: f32 = 3.5;
+const PERSON_ROOM_M: f32 = 0.8;
+/// How far round this player parking spaces are kept empty, across and up:
+/// further than the host's street reaches, and seen to again as they move.
+const PARKING_M: f32 = 450.0;
+const PARKING_UP_M: f32 = 100.0;
 /// Copies moved, checked and hurt-tested each frame, in turn.
 const MOVE_BUDGET: usize = 24;
 /// Copies put in place that are each logged; after them, every hundredth.
@@ -193,6 +201,19 @@ pub(super) struct Orphan {
     since: Instant,
     /// Who stood there before it was asked for.
     beside: Vec<Guid>,
+}
+
+/// Whether this game has its own `e`: both games run the same mission, so
+/// each makes its people and cars. The host's fighters are shown all the
+/// same, as only they can be hurt for the host.
+fn made_here_too(same_mission: bool, e: &Ent) -> bool {
+    same_mission && e.has(ent::MISSION) && !e.has(ent::COMBAT)
+}
+
+/// Whether a car (or a person) at `a` stands in one at `b`.
+fn in_the_way(a: Vector3, b: Vector3, vehicle: bool) -> bool {
+    let room = if vehicle { CAR_ROOM_M } else { PERSON_ROOM_M };
+    world::flat_distance(a, b) < room && (a.z - b.z).abs() < 2.5
 }
 
 /// The copies not heard of for too long.
@@ -552,6 +573,9 @@ impl Crowd {
     fn take(&mut self, m: &Mod, rounds: Vec<(u32, Vec<Ent>)>, now: Instant) {
         for (_, ents) in rounds {
             for e in ents {
+                if made_here_too(self.same_mission, &e) {
+                    continue;
+                }
                 let room = self.copies.len() < MAX_COPIES;
                 match self.copies.get_mut(&e.id) {
                     Some(c) if c.ent.model == e.model && c.ent.kind == e.kind => {
@@ -671,6 +695,12 @@ impl Crowd {
             let vehicle = kind == ent::VEHICLE;
             // Whoever stands there already is not the copy.
             self.asked_beside = world::listed_near(m, at, FIND_RADIUS, vehicle);
+            if car.is_none() && !self.make_room(m, at, vehicle) {
+                if let Some(c) = self.copies.get_mut(&id) {
+                    c.slot = Slot::Failed(now + RETRY_AFTER);
+                }
+                return;
+            }
             let got = if vehicle {
                 world::request_vehicle(m, model, at, heading)
             } else {
@@ -695,6 +725,41 @@ impl Crowd {
             }
             return;
         }
+    }
+
+    /// Hides this game's own cars (or people) standing where a copy is to
+    /// be made, in sight or not: a copy made in one throws both about. False
+    /// when one there has to stay, so that no copy is to be made.
+    fn make_room(&mut self, m: &Mod, at: Vector3, vehicle: bool) -> bool {
+        let ours: HashSet<Guid> = self.copies.values().filter_map(Mirror::have).collect();
+        let mine = self.reaper.me.and_then(|p| world::vehicle_of(m, p));
+        for g in self.asked_beside.clone() {
+            let near = world::coords(m, g).is_some_and(|p| in_the_way(p, at, vehicle));
+            if !near || ours.contains(&g) || self.hidden.contains_key(&g) {
+                continue;
+            }
+            if self.reaper.spared(g) || mine == Some(g) || self.reaper.me == Some(g) || mission_entity(m, g) != Some(false) {
+                self.counts.no_room += 1;
+                return false;
+            }
+            if vehicle {
+                for p in (-1..world::passenger_seats(m, g)).filter_map(|s| world::ped_in_seat(m, g, s)).collect::<Vec<_>>() {
+                    if self.reaper.me == Some(p) || ours.contains(&p) || self.reaper.spared(p) {
+                        self.counts.no_room += 1;
+                        return false;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(e) = self.hidden.entry(p) {
+                        hide(m, p, true);
+                        e.insert(false);
+                    }
+                }
+            }
+            hide(m, g, true);
+            self.hidden.insert(g, vehicle);
+            self.counts.cleared += 1;
+            self.counts.made_room += 1;
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -980,7 +1045,9 @@ impl Crowd {
             // (Right after joining everything goes at once: the street is
             // being swapped for the host's.)
             let joining = self.area_cleared_at.is_some_and(|t| now.saturating_duration_since(t) < JOIN_HIDE_ALL);
-            if !joining && world::in_sight(m, g) {
+            // One a copy has come to stand in goes all the same.
+            let stood_in = || world::coords(m, g).is_some_and(|p| self.copies.values().any(|c| c.vehicle() == vehicle && c.ent.car.is_none() && c.have().is_some() && in_the_way(p, v3(c.ent.pos), vehicle)));
+            if !joining && world::in_sight(m, g) && !stood_in() {
                 self.counts.waited_in_sight += 1;
                 if self.counts.waited_in_sight == 1 {
                     dlog!(Info, "crowd", "this game's own {} {g} is in sight: it is hidden only once this player looks away", if vehicle { "vehicle" } else { "ped" });
@@ -1117,6 +1184,14 @@ impl Crowd {
             _SET_VEHICLE_DENSITY_MULTIPLIER_CAP,
             &Args::new().float(cap)
         );
+        // The cars that wait in parking spaces are made apart from the
+        // traffic, and no density stops them.
+        if on {
+            nat!(m, SET_ALL_VEHICLE_GENERATORS_ACTIVE, &Args::new());
+        } else if let Some(at) = self.reaper.me.and_then(|p| world::coords(m, p)) {
+            let corner = |by: f32, up: f32| Vector3::new(at.x + by, at.y + by, at.z + up);
+            nat!(m, SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA, &Args::new().vector(corner(-PARKING_M, -PARKING_UP_M)).vector(corner(PARKING_M, PARKING_UP_M)).bool(false));
+        }
         let cops = nat!(m, SET_CREATE_RANDOM_COPS, &Args::new().bool(on));
         nat!(m, SET_RANDOM_TRAINS, &Args::new().bool(on));
         nat!(m, SET_RANDOM_BOATS, &Args::new().bool(on));
@@ -1723,6 +1798,24 @@ fn update_vehicle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_mission_is_not_shown_twice() {
+        let with = |flags| Ent { flags, ..Ent::default() };
+        assert!(made_here_too(true, &with(ent::MISSION)));
+        assert!(!made_here_too(true, &with(ent::MISSION | ent::COMBAT)), "the host's enemies can be fought");
+        assert!(!made_here_too(true, &with(0)), "the street is the host's");
+        assert!(!made_here_too(false, &with(ent::MISSION)), "only the host runs it");
+    }
+
+    #[test]
+    fn a_copy_is_not_made_in_another_car() {
+        let at = |x, z| Vector3::new(x, 0.0, z);
+        assert!(in_the_way(at(0.0, 0.0), at(2.0, 0.5), true));
+        assert!(!in_the_way(at(0.0, 0.0), at(2.0, 0.5), false), "people pass closer than cars");
+        assert!(!in_the_way(at(0.0, 0.0), at(5.0, 0.0), true), "the next parking space");
+        assert!(!in_the_way(at(0.0, 0.0), at(0.0, 4.0), true), "the street under a bridge");
+    }
 
     #[test]
     fn only_a_couple_of_protagonist_copies_are_made() {

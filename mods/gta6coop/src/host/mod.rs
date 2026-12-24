@@ -13,6 +13,7 @@
 //! https://github.com/ACDevkit/vicehook), which worked much of it out; see
 //! ATTRIBUTION.md. No file of it is needed, and it may run beside us.
 
+pub mod acts;
 mod checks;
 mod detour;
 mod guard;
@@ -37,6 +38,11 @@ use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSIO
 pub use checks::{door_can_be_asked, free_holds};
 pub use input::set_game_pad;
 pub use run::may_start;
+pub use thread::{game_lock, runs_scripts, starts_with};
+pub use win::readable;
+pub use run::{is_player_as, player_as, told_script_calls, telling_script, title_base, watch_address};
+pub use detour::together as watch_together;
+pub use run::watch as watch_native;
 
 use overlay::{Card, Look};
 use panels::{OwnedPanel, OwnedRow, OwnedSpan, panel_ops, panel_size};
@@ -321,6 +327,18 @@ struct Label {
 
 static LABELS: Mutex<Vec<Label>> = Mutex::new(Vec::new());
 
+/// The objective line for this frame only, and whether the game has one of
+/// its own up under it.
+static OBJECTIVE: Mutex<Option<(Vec<(String, u32)>, bool)>> = Mutex::new(None);
+
+/// Shows `spans` for this frame where the game writes its own objectives
+/// (one line higher when `raised`: the game's own is there).
+pub fn objective(spans: Vec<(String, u32)>, raised: bool) {
+    if active() {
+        *lock(&OBJECTIVE) = Some((spans, raised));
+    }
+}
+
 /// Draws `text` centred at (`x`, `y`) on screen (0 to 1) this frame, `scale`
 /// times the panel text size, in `rgba`. False on a runner's own table (it
 /// has no way to draw text at a point).
@@ -342,6 +360,7 @@ pub fn label(text: &str, x: f32, y: f32, scale: f32, rgba: u32) -> bool {
 fn cards() -> Vec<Card> {
     const MENU: u32 = 1;
     const CORNER: u32 = 2;
+    const OBJECTIVE_KEY: u32 = 3;
     const FIRST_LABEL: u32 = 100;
     /// The menu's top left; the corner panel's right edge and top.
     const MENU_AT: [f32; 2] = [0.015, 0.12];
@@ -355,6 +374,13 @@ fn cards() -> Vec<Card> {
             look: Look::Text { text: l.text, size: panels::TEXT_H * l.scale, colour: l.rgba, boxed: false },
         })
         .collect();
+    if let Some((spans, raised)) = lock(&OBJECTIVE).take() {
+        /// Measured on the game's own line (its text's top, and its height).
+        const AT: [f32; 2] = [0.5, 0.932];
+        const SIZE: f32 = 0.026;
+        let up = if raised { SIZE * 1.6 } else { 0.0 };
+        out.push(Card { key: OBJECTIVE_KEY, at: [AT[0], AT[1] - up], look: Look::Line { spans, size: SIZE } });
+    }
     let panels = lock(&PANELS);
     let plain = |p: &OwnedPanel| Look::Drawing { size: panel_size(p).into(), ops: panel_ops(p) };
     if let Some(p) = &panels[0] {

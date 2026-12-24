@@ -217,6 +217,7 @@ pub fn sample(m: &Mod, me: Guid, latch: &mut Latch) -> Option<PlayerState> {
         // This build has no native to read armour (no GET_PED_ARMOUR in the
         // catalogue), so none is sent.
         armour: 0,
+        story: None,
     })
 }
 

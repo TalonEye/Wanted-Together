@@ -89,6 +89,10 @@ In the game, press **F7** for the menu (**F1** on VODKA), or use the F9 console 
 | `mod coop say <n or words>` | Sends a quick line, e.g. `say 3` or `say need`. |
 | `mod coop give health\|armour [n]`, `give ammo`, `give weapon` | Gives your partner something; you must be within 5 m. |
 | `mod coop wheel` | As a passenger in their car, asks to take the wheel. |
+| `mod coop samelead on\|off` | On the guest: runs the host's missions as the host's character, with the guest as the partner (experimental, off by default). See [story missions](story-missions.md). |
+| `mod coop steps on\|off` | On both: what the host does for a mission (open the window, take the statue) counts in the guest's copy of it too, so that it goes on and plays the same cutscene (experimental, off by default). |
+| `mod coop samelead body on\|off` | On the guest: shows the host as the game's own Jason or Lucia, with the look the save gives them, where the game lets go of them (experimental, off by default). |
+| `mod coop scenewait on\|off` | The first player out of a mission's cutscene waits for the other (on by default). |
 | `mod coop switch` | Switches you to the other character (experimental). |
 | `mod coop missions [status\|now\|list\|tag <hex> mission\|ambient\|unknown [name]\|name <hex> [name]]` | Which scripts are missions: the status, what runs now (the mission first), the list, tagging one by hand, or naming one. |
 | `mod coop mission [status\|blips on\|off]` | The host's missions on the guest: what runs, the counts, and the blips on the host's mission people and cars. |

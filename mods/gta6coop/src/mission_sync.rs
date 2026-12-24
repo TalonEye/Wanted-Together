@@ -315,6 +315,16 @@ impl MissionSync {
         self.shown.len()
     }
 
+    /// On the guest: the mission the host's game runs.
+    pub fn host_mission(&self) -> Option<u32> {
+        self.host_mission.as_ref().map(|(h, _)| *h)
+    }
+
+    /// On the guest: this game runs the mission the host's runs.
+    pub fn same_as_host(&self) -> bool {
+        self.host_mission.as_ref().is_some_and(|(h, _)| missions::mission() == Some(*h))
+    }
+
     /// From `lib.rs` each frame: the crowd's mission entities (on the host
     /// the ones it sends, on the guest its copies of them).
     pub fn feed(&mut self, hosting: bool, ents: Vec<(u16, Guid)>) {

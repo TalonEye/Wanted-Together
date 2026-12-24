@@ -27,7 +27,7 @@ mod heard;
 
 use crowd::{Crowd, Who};
 
-use coop_net::{Ask, Boom, DEFAULT_PORT, Hazard, LOG_CHUNK, MAX_LOG, Drive, Event, Gift, LINES, Me, MissionBlip, Outcome, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Test, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
+use coop_net::{Ask, Boom, DEFAULT_PORT, Hazard, LOG_CHUNK, MAX_LOG, Drive, Event, Gift, LINES, Me, StoryPed, MissionBlip, Outcome, PROTOCOL, PlayerState, Role, Rules, Session, Signal, Status, Test, Timing, Vehicle, WorldState, activity, clean_code, clean_name, clean_note, flags, wall_ms};
 
 /// Story protagonist model hashes, as the mod has them (`world.rs`).
 const JASON: u64 = 0xfbf1_dae4_1545_b75d;
@@ -174,8 +174,15 @@ fn model_of(role: Role) -> u64 {
 enum Mode {
     /// A few metres behind the player.
     Follow,
+    /// Standing until the player's game shows it a spot (a ping, or a walk
+    /// the story gave its ped), then walking to that spot.
+    Errand,
     /// Walking circles around the player.
     Circle,
+    /// Walking a circle that stays where it began.
+    Lead,
+    /// Walking to the waypoint on the player's own map, and stopping there.
+    Go,
     /// Driving circles in a car (one the player was seen in, or `--car`).
     Drive,
     /// A copy of the player, beside them: walks, drives, gets in and out.
@@ -192,6 +199,9 @@ impl Mode {
         Some(match text.trim().to_ascii_lowercase().as_str() {
             "follow" => Mode::Follow,
             "circle" => Mode::Circle,
+            "lead" => Mode::Lead,
+            "go" | "goto" => Mode::Go,
+            "errand" | "errands" => Mode::Errand,
             "drive" => Mode::Drive,
             "mirror" => Mode::Mirror,
             "ride" => Mode::Ride,
@@ -204,6 +214,9 @@ impl Mode {
         match self {
             Mode::Follow => "follow",
             Mode::Circle => "circle",
+            Mode::Lead => "lead",
+            Mode::Go => "go",
+            Mode::Errand => "errand",
             Mode::Drive => "drive",
             Mode::Mirror => "mirror",
             Mode::Ride => "ride",
@@ -238,6 +251,9 @@ fn heading_of(vx: f32, vy: f32) -> f32 {
 }
 
 /// Distance on the ground.
+/// Go mode stops this near the waypoint (m).
+const GO_REACHED: f32 = 0.5;
+
 fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
@@ -480,6 +496,7 @@ enum GiveWhat {
 const HELP: &str = "\
 commands:
   follow | circle | drive | mirror | ride | still   how the bot moves (ride: beside you in your car)
+  lead / go                                  walk a circle that stays put / walk to YOUR map waypoint (fast: run)
   aim [on|off] / shoot [N] / weapon [HEX]    raise a weapon, fire N shots, hold a weapon (pistol)
   jump                                       jump once
   wanted N                                   have N police stars (shared wanted level)
@@ -824,6 +841,13 @@ struct Bot {
     placed: bool,
     angle: f32,
     centre: Option<[f32; 3]>,
+    /// Where an errand goes (`errand` mode).
+    errand: Option<[f32; 3]>,
+    /// Where the story last wanted it, so it goes there once.
+    story_spot: Option<[f32; 3]>,
+    /// It rides because the story has it ride (`errand` mode).
+    story_ride: bool,
+    next_shot: Option<Instant>,
     still_at: Option<[f32; 3]>,
     away: Option<(Instant, [f32; 3])>,
     car: Option<u64>,
@@ -948,6 +972,10 @@ impl Bot {
             placed: false,
             angle: 0.0,
             centre: None,
+            errand: None,
+            story_spot: None,
+            story_ride: false,
+            next_shot: None,
             still_at: None,
             away: None,
             told_no_car: false,
@@ -1161,6 +1189,7 @@ impl Bot {
                 Event::Payout { amount } => self.log.say("team", &format!("you shared ${amount} with the bot")),
                 Event::MissionStarted { script, name, .. } => self.log.say("mission", &format!("your game started a mission: {} ({script:#010x})", if name.is_empty() { "no name" } else { &name })),
                 Event::MissionEnded { script, outcome, reason } => self.log.say("mission", &format!("your game's mission {script:#010x} {} ({reason})", outcome.word())),
+                Event::Step { script, spot, action, pos } => self.log.say("mission", &format!("your game did {action:08x} at spot {spot:08x} of mission {script:#010x}, at ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2])),
             }
         }
     }
@@ -1602,7 +1631,7 @@ impl Bot {
     /// moment's thought) and lets them drive.
     fn asked_by_player(&mut self, s: &Session, id: u32, ask: Ask) {
         match ask {
-            Ask::BringYou { pos } => {
+            Ask::BringYou { pos, .. } => {
                 self.bring = Some((Instant::now() + BRING_AFTER, id, pos));
                 self.log.say("team", &format!("you asked the bot to come to ({:.1}, {:.1}, {:.1}): it says yes in {} s", pos[0], pos[1], pos[2], BRING_AFTER.as_secs()));
             }
@@ -1617,6 +1646,10 @@ impl Bot {
     fn signalled(&mut self, signal: Signal) {
         match signal {
             Signal::Spot { pos } => {
+                if self.mode == Mode::Errand {
+                    self.errand = Some(pos);
+                    self.log.say("bot", &format!("errand: walking to ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]));
+                }
                 let (dx, dy) = (pos[0] - self.pos[0], pos[1] - self.pos[1]);
                 self.log.say("team", &format!("you pinged a spot {:.0} m {} of the bot ({:.1}, {:.1}, {:.1})", dx.hypot(dy), compass(dx, dy), pos[0], pos[1], pos[2]));
             }
@@ -1655,6 +1688,12 @@ impl Bot {
         self.pos = pos;
         self.still_at = Some(pos);
         self.placed = true;
+        // It stays where it was asked to: a mode that moves it would take
+        // it straight back (and the story's ped with it, once taken over).
+        // Errands only move it when it is sent on one.
+        if self.mode != Mode::Errand && !self.story_ride {
+            self.mode = Mode::Still;
+        }
         self.log.say("team", &format!("the bot said yes and came to ({:.1}, {:.1}, {:.1}){}", pos[0], pos[1], pos[2], if sent { "" } else { " [answer not sent]" }));
     }
 
@@ -1727,6 +1766,11 @@ impl Bot {
             }
             Cmd::Fast(on) => {
                 self.drive_fast = on;
+                // On the way to a waypoint it is the pace, not the mode.
+                if self.mode == Mode::Go {
+                    self.log.say("bot", if on { "running to the waypoint" } else { "walking to the waypoint" });
+                    return true;
+                }
                 self.mode = Mode::Drive;
                 self.log.say("bot", if on { "driving fast: 35 m/s in a 120 m circle. Watch the car copy: it should glide, not jump (the log counts car snaps)" } else { "driving slowly again" });
             }
@@ -1863,7 +1907,7 @@ impl Bot {
                     self.log.say("tour", "stopped");
                 }
             }
-            Cmd::Bring => self.ask(Ask::BringYou { pos: self.pos }, "come to the bot"),
+            Cmd::Bring => self.ask(Ask::BringYou { pos: self.pos, story: false }, "come to the bot"),
             Cmd::Ping => {
                 let (fx, fy) = forward(self.heading);
                 let pos = [self.pos[0] + fx * PING_AHEAD, self.pos[1] + fy * PING_AHEAD, self.pos[2]];
@@ -2251,6 +2295,34 @@ impl Bot {
             self.log.say("bot", "back from far away");
         }
 
+        // On errands it gets into the player's car and out as the story has it.
+        match (self.mode, a.story) {
+            (Mode::Errand, Some(StoryPed::Rides { .. })) => {
+                self.log.say("bot", "the story has it ride with you: getting in");
+                self.story_ride = true;
+                self.mode = Mode::Ride;
+            }
+            (Mode::Ride, Some(StoryPed::Out { .. })) if self.story_ride => {
+                self.log.say("bot", "the story wants it out of the car");
+                self.story_ride = false;
+                self.mode = Mode::Errand;
+            }
+            (Mode::Errand, Some(StoryPed::Wanted { to, .. })) if self.story_spot != Some(to) => {
+                self.story_spot = Some(to);
+                self.errand = Some(to);
+                self.log.say("bot", &format!("the story wants it at ({:.1}, {:.1}, {:.1}): walking there", to[0], to[1], to[2]));
+            }
+            (Mode::Errand, None | Some(StoryPed::Acts { .. })) => self.story_spot = None,
+            // Two shots a second, straight ahead.
+            (Mode::Errand, Some(StoryPed::Fight { .. })) if self.next_shot.is_none_or(|t| now >= t) => {
+                if self.next_shot.is_none() {
+                    self.log.say("bot", "the story has it fight: shooting");
+                }
+                self.shots = self.shots.saturating_add(1);
+                self.next_shot = Some(now + Duration::from_millis(500));
+            }
+            _ => {}
+        }
         match self.mode {
             Mode::Follow => {
                 let (fx, fy) = forward(a.heading);
@@ -2272,6 +2344,58 @@ impl Bot {
                 }
             }
             Mode::Circle => self.circle(a.pos, 5.0, 2.0, dt),
+            // A circle that stays where it began, whatever the player does:
+            // for a player whose own ped follows the bot (the puppet test).
+            Mode::Lead => {
+                let centre = *self.centre.get_or_insert(a.pos);
+                self.circle(centre, 8.0, 2.5, dt);
+            }
+            // From where the player stands to the waypoint on their map, in
+            // a straight line (the bot knows no walls or roads), at a walk,
+            // or a run with `fast`. The player's own height is used: the
+            // bot does not know the ground, and a player who follows it does.
+            Mode::Go => {
+                if self.centre.is_none() {
+                    self.centre = Some(a.pos);
+                    self.pos = a.pos;
+                }
+                match a.waypoint {
+                    Some(to) => {
+                        self.told_no_car = false;
+                        let d = dist2(self.pos, to);
+                        if d > GO_REACHED {
+                            let step = (if self.drive_fast { 5.5 } else { 2.5 } * dt).min(d);
+                            let (dx, dy) = (to[0] - self.pos[0], to[1] - self.pos[1]);
+                            self.pos[0] += dx / d * step;
+                            self.pos[1] += dy / d * step;
+                            self.heading = heading_of(dx, dy);
+                        }
+                    }
+                    None => {
+                        if !self.told_no_car {
+                            self.told_no_car = true;
+                            self.log.say("bot", "go needs a waypoint: set one on your map in the game. Standing until then.");
+                        }
+                    }
+                }
+                self.pos[2] = a.pos[2];
+            }
+            Mode::Errand => {
+                if let Some(to) = self.errand {
+                    let d = dist2(self.pos, to);
+                    if d > GO_REACHED {
+                        let step = (2.5 * dt).min(d);
+                        let (dx, dy) = (to[0] - self.pos[0], to[1] - self.pos[1]);
+                        self.pos[0] += dx / d * step;
+                        self.pos[1] += dy / d * step;
+                        self.heading = heading_of(dx, dy);
+                        self.pos[2] = to[2];
+                    } else {
+                        self.log.say("bot", "errand: there");
+                        self.errand = None;
+                    }
+                }
+            }
             Mode::Drive => {
                 let centre = *self.centre.get_or_insert(a.pos);
                 match self.car {
@@ -2403,6 +2527,7 @@ impl Bot {
             waypoint: self.waypoint,
             activity: self.activity,
             armour: if self.dead { 0 } else { self.armour },
+            story: None,
         }
     }
 }
@@ -2419,7 +2544,7 @@ options:
   --role jason|lucia        who the bot plays (default lucia)
   --name NAME               its name (default \"<role> bot\")
   --code CODE               the session code, if the host has one
-  --mode follow|circle|drive|mirror|still   how it moves (default follow)
+  --mode follow|circle|lead|go|drive|mirror|still   how it moves (default follow)
   --car HEX                 the car drive mode uses (default: the last one you were in)
   --time HH:MM              when hosting: the game clock it starts at (default 12:00)
   --crowd N                 when hosting: send N (1 to 48) fake people and cars as the host's street
@@ -2593,6 +2718,8 @@ mod tests {
         assert_eq!(parse_cmd("lag 200"), Ok(Cmd::Lag(200)));
         assert_eq!(parse_cmd(" LOSS 150 "), Ok(Cmd::Loss(100)));
         assert_eq!(parse_cmd("circle"), Ok(Cmd::Mode(Mode::Circle)));
+        assert_eq!(parse_cmd("go"), Ok(Cmd::Mode(Mode::Go)));
+        assert_eq!(parse_cmd("lead"), Ok(Cmd::Mode(Mode::Lead)));
         assert_eq!(parse_cmd("scene"), Ok(Cmd::Scene(None)));
         assert_eq!(parse_cmd("dead off"), Ok(Cmd::Dead(Some(false))));
         assert_eq!(parse_cmd("role jason"), Ok(Cmd::Role(Role::Jason)));
@@ -2862,7 +2989,7 @@ mod tests {
 
         // Come to me: a yes after a moment, and the bot is there.
         let spot = [150.0, 250.0, 12.0];
-        let bring = host.send_ask(Ask::BringYou { pos: spot }).unwrap();
+        let bring = host.send_ask(Ask::BringYou { pos: spot, story: false }).unwrap();
         bot.command(Cmd::Mode(Mode::Still), Instant::now());
         let asked_at = Instant::now();
         assert!(run(&mut bot, &host, at, |_, ev| yes(ev, bring)), "the bot never came");

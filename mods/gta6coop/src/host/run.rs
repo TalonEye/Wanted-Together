@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, A
 use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
+use larp_mod_api::Guid;
+
 use super::guard::{self, Fault};
 use super::image::{self, Image};
 use super::{detour, input, lock, overlay, phone, say, thread, win};
@@ -214,6 +216,16 @@ pub fn on_tick() -> bool {
     TICKING.load(Ordering::Relaxed) == win::thread_id()
 }
 
+/// Runs `call`, which has the game run a script's code, as if between ticks:
+/// what that code asks is watched, and answered as [`player_as`] has it. No
+/// tick starts meanwhile, as this one isn't over.
+pub fn as_scripts<R>(call: impl FnOnce() -> R) -> R {
+    let ticking = TICKING.swap(0, Ordering::Relaxed);
+    let r = call();
+    TICKING.store(ticking, Ordering::Relaxed);
+    r
+}
+
 fn run_handler(at: usize, ctx: *mut NativeContext) {
     // SAFETY: `at` is a native's handler (or the way to its original).
     let f = unsafe { std::mem::transmute::<usize, Handler>(at) };
@@ -237,6 +249,7 @@ extern "C" fn on_player_ped(ctx: *mut NativeContext) {
     if stopped() || on_tick() {
         return;
     }
+    answer_as(ctx);
     let frame = ask(FRAMES.load(Ordering::Relaxed));
     if frame == TICKED.load(Ordering::Relaxed) {
         return;
@@ -250,6 +263,82 @@ extern "C" fn on_player_ped(ctx: *mut NativeContext) {
     if go {
         TICKED.store(frame, Ordering::Relaxed);
         round();
+    }
+}
+
+// ---- Another player for one script ------------------------------------------
+
+const GET_HASH_OF_THIS_SCRIPT_NAME: u64 = 0xA3D9_B69F_43D3_6D80;
+static NAME_OF: AtomicUsize = AtomicUsize::new(0);
+/// The script to be told of another player (its name's hash, 0 for none),
+/// and that player's ped.
+static AS_SCRIPT: AtomicU32 = AtomicU32::new(0);
+static AS_PED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The thread told so, from its first question on; 0 for none.
+static AS_THREAD: AtomicI32 = AtomicI32::new(0);
+
+/// Has the game script of this name hash told that the player is `ped`, from
+/// its next first question until this is called with `None`.
+pub fn player_as(who: Option<(u32, Guid)>) {
+    let Some((script, ped)) = who else {
+        AS_SCRIPT.store(0, Ordering::Release);
+        AS_THREAD.store(0, Ordering::Release);
+        return;
+    };
+    let Some(name_of) = handler(GET_HASH_OF_THIS_SCRIPT_NAME) else { return };
+    NAME_OF.store(name_of, Ordering::Relaxed);
+    AS_PED[0].store(ped.low, Ordering::Relaxed);
+    AS_PED[1].store(ped.high, Ordering::Relaxed);
+    if AS_SCRIPT.swap(script, Ordering::AcqRel) != script {
+        AS_THREAD.store(0, Ordering::Release);
+    }
+}
+
+/// Whether a script is told so now.
+pub fn telling_script() -> bool {
+    AS_THREAD.load(Ordering::Relaxed) != 0
+}
+
+/// In a watcher: the script calling is the one told so, and `ped` is who it
+/// takes for the player.
+pub fn is_player_as(ped: Guid) -> bool {
+    let thread = AS_THREAD.load(Ordering::Acquire);
+    thread != 0
+        && ped.low == AS_PED[0].load(Ordering::Relaxed)
+        && ped.high == AS_PED[1].load(Ordering::Relaxed)
+        && ask(SCRIPT.load(Ordering::Relaxed)) == thread
+}
+
+/// In a watcher: the name's hash of the script calling.
+pub fn calling_script() -> Option<u32> {
+    Some(ask(handler(GET_HASH_OF_THIS_SCRIPT_NAME)?) as u32).filter(|&h| h != 0)
+}
+
+/// In a watcher: the script calling is the one told so.
+pub fn told_script_calls() -> bool {
+    let thread = AS_THREAD.load(Ordering::Acquire);
+    thread != 0 && ask(SCRIPT.load(Ordering::Relaxed)) == thread
+}
+
+/// Puts the other player's ped in the answer when it is that script asking.
+fn answer_as(ctx: *mut NativeContext) {
+    let script = AS_SCRIPT.load(Ordering::Acquire);
+    if script == 0 {
+        return;
+    }
+    let me = ask(SCRIPT.load(Ordering::Relaxed));
+    match AS_THREAD.load(Ordering::Acquire) {
+        0 if ask(NAME_OF.load(Ordering::Relaxed)) as u32 == script => AS_THREAD.store(me, Ordering::Release),
+        told if told == me && me != 0 => {}
+        _ => return,
+    }
+    // SAFETY: the caller's own cells; the answer is a ped, of two.
+    unsafe {
+        let ret = (*ctx).ret;
+        if !ret.is_null() {
+            *ret = AS_PED[0].load(Ordering::Relaxed);
+            *ret.add(1) = AS_PED[1].load(Ordering::Relaxed);
+        }
     }
 }
 
@@ -432,13 +521,15 @@ fn lock_held() -> u32 {
 
 /// Gives back what a native that faulted kept of the lock they all take:
 /// left held, it stops every script for good. Whether there was anything.
-fn let_go() -> bool {
+pub fn let_go() -> bool {
     thread::game_lock().is_some_and(|l| l.back_to(HELD_BEFORE.load(Ordering::Relaxed)))
 }
 
 // ---- Watching natives -------------------------------------------------------
 
 const WATCHERS_EACH: usize = 4;
+/// Natives that can be watched at once.
+const WATCHED_MAX: usize = 512;
 
 struct Watched {
     id: AtomicU64,
@@ -446,7 +537,7 @@ struct Watched {
     watchers: [AtomicUsize; WATCHERS_EACH],
 }
 
-static WATCHED: [Watched; 128] = [const { Watched { id: AtomicU64::new(0), original: AtomicUsize::new(0), watchers: [const { AtomicUsize::new(0) }; WATCHERS_EACH] } }; 128];
+static WATCHED: [Watched; WATCHED_MAX] = [const { Watched { id: AtomicU64::new(0), original: AtomicUsize::new(0), watchers: [const { AtomicUsize::new(0) }; WATCHERS_EACH] } }; WATCHED_MAX];
 /// How many of them are in use.
 static WATCHING: Mutex<usize> = Mutex::new(0);
 
@@ -455,6 +546,27 @@ static WATCHING: Mutex<usize> = Mutex::new(0);
 /// carries the tick).
 pub fn watch(id: u64, watcher: NativeWatcher) -> bool {
     let Some(at) = handler(id).filter(|_| id != PLAYER_PED_ID) else { return false };
+    watch_at(id, at, watcher)
+}
+
+/// Where the game's code is loaded, worked out from two natives whose
+/// place in it is known (`catalog`): none if they disagree, which they
+/// would on another build of the game.
+pub fn title_base() -> Option<usize> {
+    let of = |id: u64| Some(handler(id)?.checked_sub(larp_mod_api::catalog::info(id)?.rva as usize)?);
+    let (a, b) = (of(PLAYER_PED_ID)?, of(larp_mod_api::natives::GET_GAME_TIMER)?);
+    (a == b && a & 0xffff == 0).then_some(a)
+}
+
+/// As [`watch`], for a handler that is not a native's but is called the
+/// same way (the methods of the game's script objects), by its place in
+/// the game's code. The watcher is told `key` as the id.
+pub fn watch_address(key: u64, rva: usize, watcher: NativeWatcher) -> bool {
+    let Some(base) = title_base() else { return false };
+    watch_at(key, base + rva, watcher)
+}
+
+fn watch_at(id: u64, at: usize, watcher: NativeWatcher) -> bool {
     let watcher = watcher as *const () as usize;
     let mut used = lock(&WATCHING);
     if let Some(w) = WATCHED[..*used].iter().find(|w| w.id.load(Ordering::Relaxed) == id) {

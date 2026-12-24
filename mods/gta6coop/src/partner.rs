@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use coop_net::{PlayerState, Role, Rules, Vehicle, flags};
 use larp_mod_api::{Guid, Mod, Vector3};
 
+use crate::leadped::Got;
 use crate::debug::{self, dlog};
 use crate::world::{self, Spawned};
 
@@ -126,7 +127,7 @@ const EQUIP_TRIES: u32 = 20;
 /// `world::go_aiming`).
 const ARMED_FOR: Duration = Duration::from_millis(500);
 /// Shots drawn from one state at most (a burst from an automatic).
-const MAX_SHOTS: u8 = 6;
+pub const MAX_SHOTS: u8 = 6;
 /// Their car within this of yours, same model, them in a passenger seat:
 /// they are riding in yours (m).
 const RIDE_MATCH_M: f32 = 8.0;
@@ -432,6 +433,10 @@ pub struct Partner {
     looks: Option<(Looks, Instant)>,
     /// They sit in this player's own car.
     riding_mine: bool,
+    /// The story's ped they are, while it sits where they sit (companion.rs):
+    /// it takes the stand-in's place in a vehicle.
+    pub story_ped: Option<Guid>,
+    story_seated: Option<Guid>,
     /// They are at the wheel of this player's own car (it is moved after
     /// their state).
     driving_mine: bool,
@@ -447,6 +452,20 @@ pub struct Partner {
     /// The story's own ped of their character stands for them now (see
     /// `companion.rs`): the stand-in is hidden and given no orders.
     pub stand_aside: bool,
+    /// This game's mission takes the stand-in for its player (samelead.rs):
+    /// it is seen in its cutscenes, which place it themselves.
+    pub leads: bool,
+    /// It has the stand-in in a scene of its own.
+    pub lead_acts: bool,
+    /// The stand-in is to be the game's own Jason or Lucia (leadped.rs).
+    pub own_lead: bool,
+    lead: crate::leadped::LeadPed,
+    /// The game's own was not to be had: a plain stand-in this time.
+    plain: bool,
+    /// Where they last were outside a cutscene, and whether the stand-in was
+    /// put there since theirs began.
+    before_scene: Option<([f32; 3], f32)>,
+    waits_out: bool,
     pub counts: Counts,
 }
 
@@ -480,11 +499,20 @@ impl Default for Partner {
             hits: Vec::new(),
             looks: None,
             riding_mine: false,
+            story_ped: None,
+            story_seated: None,
             driving_mine: false,
             ride_car: None,
             claimed: None,
             held: false,
             stand_aside: false,
+            leads: false,
+            lead_acts: false,
+            own_lead: false,
+            lead: crate::leadped::LeadPed::default(),
+            plain: false,
+            before_scene: None,
+            waits_out: false,
             counts: Counts::default(),
         }
     }
@@ -535,13 +563,40 @@ impl Partner {
             return;
         }
         self.forget_vanished(m);
-        let hide = s.scene || local_scene || self.stand_aside;
+        if !s.scene {
+            self.before_scene = Some((s.pos, s.heading));
+        }
         if !self.ped_ready(m, me, s, role) {
             return;
         }
         let Slot::Have { guid: ped, .. } = self.ped else { return };
+        // The game's own character may be in the scene that plays here.
+        let cast = local_scene && self.lead.is(ped);
+        let hide = !self.leads && !cast && (s.scene || local_scene || self.stand_aside);
         self.set_hidden(m, ped, hide, s.scene, local_scene);
+        if cast || self.leads && (local_scene || self.lead_acts) {
+            self.last_order = None;
+            return;
+        }
+        if self.leads && s.scene {
+            // Their scene moves them about, and this game does not show it.
+            // The stand-in waits where they were as it began: this game's
+            // copy of the mission may want its player there to go on.
+            if !std::mem::replace(&mut self.waits_out, true)
+                && let Some((at, heading)) = self.before_scene
+            {
+                dlog!(Info, "partner", "they are in a scene this game does not show: the stand-in waits at {}", debug::a3(at));
+                world::stop(m, ped);
+                world::place(m, ped, v3(at), heading);
+            }
+            self.last_order = None;
+            return;
+        }
+        self.waits_out = false;
         if self.life(m, ped, s) {
+            return;
+        }
+        if self.story_rides(m, me, s) {
             return;
         }
         if self.stand_aside {
@@ -579,8 +634,9 @@ impl Partner {
         let counts = std::mem::take(&mut self.counts);
         if let Slot::Have { guid, .. } = self.ped {
             dlog!(Info, "partner", "deleting the stand-in {guid}");
-            world::delete(m, guid, false);
+            self.dismiss(m, guid);
         }
+        self.lead.give_back(m);
         if let Slot::Have { guid, .. } = self.car {
             if me.and_then(|p| world::vehicle_of(m, p)) == Some(guid) {
                 dlog!(Info, "partner", "you sit in the copy of their car {guid}: it stays, yours now");
@@ -767,6 +823,7 @@ impl Partner {
         {
             dlog!(Warn, "partner", "the stand-in {guid} is gone: the game removed it (a mission clean-up or loading screen?). Spawning another");
             self.counts.vanished += 1;
+            self.lead.give_back(m);
             self.forget_ped();
         }
         if let Slot::Have { guid, .. } = self.car
@@ -791,6 +848,17 @@ impl Partner {
         self.vulnerable = None;
         self.airborne_until = None;
         self.lying.end();
+        self.plain = false;
+    }
+
+    /// Takes the stand-in out of the world: a borrowed character is given
+    /// back to the game, one made here is deleted.
+    fn dismiss(&mut self, m: &Mod, ped: Guid) {
+        if self.lead.is(ped) {
+            self.lead.give_back(m);
+        } else {
+            world::delete(m, ped, false);
+        }
     }
 
     /// Spawns (or respawns, if the model changed) the stand-in ped. True
@@ -803,11 +871,21 @@ impl Partner {
         let model = model_for(m, s, role);
         let at = v3(s.pos);
         match self.ped {
-            Slot::Have { model: have, .. } if have == model => return true,
+            Slot::Have { guid, model: have } if have == model => {
+                let late = self.own_lead && self.plain && me.is_some_and(|p| world::model_of(m, p) != Some(model));
+                if late && let Some(role) = crate::sync::role_of_model(model) && self.lead.turned_up(m, role, guid) {
+                    dlog!(Info, "partner", "the game has its own {} out now: they are the stand-in instead of {guid}", role.name());
+                    self.dismiss(m, guid);
+                    self.counts.deletes += 1;
+                    self.forget_ped();
+                } else {
+                    return true;
+                }
+            }
             Slot::Have { guid, model: have } => {
                 // They switched character: a new stand-in of the new model.
                 dlog!(Info, "partner", "their model changed {have:016x} -> {model:016x}: replacing the stand-in {guid}");
-                world::delete(m, guid, false);
+                self.dismiss(m, guid);
                 self.counts.deletes += 1;
                 self.forget_ped();
             }
@@ -826,6 +904,31 @@ impl Partner {
                 });
                 if since.elapsed() < FIRST_STAND_IN_DELAY {
                     return false;
+                }
+                let other = me.is_some_and(|p| world::model_of(m, p) != Some(model));
+                if self.own_lead && !self.plain && other
+                    && let Some(role) = crate::sync::role_of_model(model)
+                {
+                    match self.lead.ask(m, role) {
+                        Got::Soon => return false,
+                        Got::No => self.plain = true,
+                        Got::Ped(guid) => {
+                            world::make_obedient(m, guid);
+                            world::set_invincible(m, guid, true);
+                            world::stop(m, guid);
+                            world::place(m, guid, at, s.heading);
+                            self.forget_ped();
+                            self.ped = Slot::Have { guid, model };
+                            // Kept bare-handed like a ped made here, until
+                            // it is known to have an inventory.
+                            self.bare = crate::host::active();
+                            self.has_brain = true;
+                            self.driving_on = None;
+                            self.counts.ped_spawns += 1;
+                            m.log("partner: the stand-in is the game's own character");
+                            return true;
+                        }
+                    }
                 }
                 if !world::load_model(m, model) {
                     match self.loading {
@@ -960,6 +1063,10 @@ impl Partner {
                 self.counts.deaths += 1;
                 dlog!(Info, "partner", "they died: the stand-in {ped} dies too");
                 world::stop(m, ped);
+                if self.lead.is(ped) {
+                    // The game's own character is not killed for this.
+                    return true;
+                }
                 world::set_invincible(m, ped, false);
                 world::set_health(m, ped, 0);
             }
@@ -967,7 +1074,7 @@ impl Partner {
         }
         if self.shown_dead || world::is_dead(m, ped) {
             dlog!(Info, "partner", "they are alive{}: a fresh stand-in", if self.shown_dead { " again" } else { " but the stand-in died here" });
-            world::delete(m, ped, false);
+            self.dismiss(m, ped);
             self.counts.deletes += 1;
             self.forget_ped();
             return true;
@@ -1139,6 +1246,13 @@ impl Partner {
             }
         }
         self.airborne_until = None;
+        // Left without an order, the game's own character finds something to
+        // do, and wanders off (2026-12-24).
+        if order == Order::Hold && self.lead.is(ped) && !matches!(self.last_order, Some((_, Order::Hold))) {
+            world::stand_still(m, ped);
+            self.last_order = Some((Instant::now(), order));
+            return;
+        }
         if !worth_giving(self.last_order.map(|(when, o)| (when.elapsed(), o)), order) {
             return;
         }
@@ -1175,6 +1289,31 @@ impl Partner {
             Order::Hold => {}
         }
         self.last_order = Some((Instant::now(), order));
+    }
+
+    /// The story's ped sits where they sit, in the stand-in's place. True
+    /// while it does.
+    fn story_rides(&mut self, m: &Mod, me: Option<Guid>, s: &PlayerState) -> bool {
+        if let (Some(ped), Some(v)) = (self.story_ped, &s.vehicle) {
+            if self.story_seated != Some(ped) {
+                self.story_seated = Some(ped);
+                dlog!(Info, "partner", "the story's ped {ped} sits where they sit (seat {})", v.seat);
+            }
+            self.drive(m, me, ped, v);
+            return true;
+        }
+        if let Some(ped) = self.story_seated.take() {
+            if self.story_ped == Some(ped) {
+                self.drop_car(m, me, ped);
+            } else {
+                // The story has it: it stays seated or gets out as told.
+                self.ride_car = None;
+                self.claimed = None;
+                self.riding_mine = false;
+                self.driving_mine = false;
+            }
+        }
+        false
     }
 
     /// In a vehicle: they ride in this player's car (the stand-in sits in

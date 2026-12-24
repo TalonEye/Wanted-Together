@@ -39,12 +39,17 @@ fn call(m: &Mod, hash: u64, name: &'static str, args: &Args) -> Option<Result4> 
     r
 }
 
+/// Not in the catalogue, named here by what the game's scripts do with it:
+/// they give it the player's index, another ped and three flags, after which
+/// that ped is the player. `SET_PLAYER_MODEL` left the model as it was.
+const CHANGE_PLAYER_PED: u64 = 0x0ab7_68c9_0340_657c;
+
 const NATIVES: &[(&str, u64)] = &[
     ("GET_GAME_TIMER", n::GET_GAME_TIMER),
     ("GET_IS_LOADING_SCREEN_ACTIVE", n::GET_IS_LOADING_SCREEN_ACTIVE),
     ("IS_PLAYER_SWITCH_IN_PROGRESS", n::IS_PLAYER_SWITCH_IN_PROGRESS),
     ("IS_SCREEN_FADED_OUT", n::IS_SCREEN_FADED_OUT),
-    ("SET_PLAYER_MODEL", n::SET_PLAYER_MODEL),
+    ("CHANGE_PLAYER_PED", CHANGE_PLAYER_PED),
 ];
 
 /// How long the slower reads are kept before they are read again.
@@ -57,9 +62,9 @@ const NOTICE_FOR: Duration = Duration::from_secs(8);
 const FAIL_WINDOW: Duration = Duration::from_secs(10);
 /// How long the offer to switch character stands.
 const OFFER_FOR: Duration = Duration::from_secs(20);
-/// How long a model may take to load before the switch gives up.
-const LOAD_FOR: Duration = Duration::from_secs(5);
-/// How long after `SET_PLAYER_MODEL` the player's model is looked at.
+/// How long the other character is looked for before the switch gives up.
+const LOOK_FOR: Duration = Duration::from_secs(5);
+/// How long after `CHANGE_PLAYER_PED` the player's model is looked at.
 const CHECK_AFTER: Duration = Duration::from_millis(1500);
 const CHECK_UNTIL: Duration = Duration::from_secs(4);
 
@@ -248,7 +253,7 @@ impl Watch {
 }
 
 /// The character to switch to, or why not now.
-fn may_switch(mine: Option<Role>, scene: bool, in_vehicle: bool, downed: bool, dead: bool) -> Result<Role, &'static str> {
+fn may_switch(mine: Option<Role>, scene: bool, in_vehicle: bool, downed: bool, dead: bool, mission: bool) -> Result<Role, &'static str> {
     let mine = mine.ok_or("the mod does not know which character you play")?;
     if scene {
         Err("not during a cutscene")
@@ -256,6 +261,8 @@ fn may_switch(mine: Option<Role>, scene: bool, in_vehicle: bool, downed: bool, d
         Err("get out of the vehicle first")
     } else if downed || dead {
         Err("not while you are down")
+    } else if mission {
+        Err("not in a mission, whose script has its own idea of who you are")
     } else {
         Ok(mine.other())
     }
@@ -271,6 +278,14 @@ fn model_of_role(r: Role) -> u64 {
         Role::Jason => world::JASON,
         Role::Lucia => world::LUCIA,
     }
+}
+
+/// The game's own ped of a character near this player, never the stand-in.
+fn character_near(m: &Mod, me: Guid, stand_in: Option<Guid>, model: u64) -> Option<Guid> {
+    let near = crate::crowd::peds_near(m, me).ok()?;
+    near.into_iter().find(|&g| {
+        g.is_some() && g != me && Some(g) != stand_in && world::model_of(m, g) == Some(model) && !world::is_dead(m, g)
+    })
 }
 
 /// A character switch under way.
@@ -300,8 +315,15 @@ pub struct Story {
 }
 
 impl Story {
+    /// The player picked who to play: the switch is tried when the story has
+    /// them as the other one.
+    pub fn play_as(&mut self, m: &Mod, role: Role) {
+        let now = game::player_ped(m).and_then(|p| world::model_of(m, p)).and_then(sync::role_of_model);
+        self.wanted = now.is_some_and(|r| r != role);
+    }
+
     fn start_switch(&mut self, m: &Mod, to: Role) {
-        dlog!(Info, "story", "switching this player to {} (experimental, SET_PLAYER_MODEL is untested)", to.name());
+        dlog!(Info, "story", "switching this player to {} (experimental, CHANGE_PLAYER_PED is untested)", to.name());
         m.notify(&format!("co-op: switching to {}...", to.name()), 3000);
         self.tried += 1;
         self.switch = Switch::Loading { to, at: Instant::now() };
@@ -325,17 +347,18 @@ impl Story {
                     self.switch = Switch::Idle;
                     return;
                 }
-                let model = model_of_role(to);
-                if world::load_model(m, model) {
-                    let r = nat!(m, SET_PLAYER_MODEL, &Args::new().int(0).u64(model).bool(false));
-                    dlog!(Info, "story", "SET_PLAYER_MODEL(0, {model:#x}, false) {}", if r.is_some() { "called" } else { "could not be called" });
+                let Some(me) = f.me else { return };
+                if let Some(ped) = character_near(m, me, f.stand_in, model_of_role(to)) {
+                    let args = Args::new().int(0).guid(ped).bool(false).bool(true).bool(false);
+                    let r = call(m, CHANGE_PLAYER_PED, "CHANGE_PLAYER_PED", &args);
+                    dlog!(Info, "story", "CHANGE_PLAYER_PED(0, {ped}, false, true, false) from {me}: {:?}", r.map(|r| r.uint() & 0xff));
                     if r.is_none() {
-                        self.give_up(m, to, "SET_PLAYER_MODEL could not be called");
+                        self.give_up(m, to, "CHANGE_PLAYER_PED could not be called");
                         return;
                     }
                     self.switch = Switch::Checking { to, at: Instant::now() };
-                } else if at.elapsed() >= LOAD_FOR {
-                    self.give_up(m, to, "the model did not load in 5 s");
+                } else if at.elapsed() >= LOOK_FOR {
+                    self.give_up(m, to, "the story's own ped of them is not near");
                 }
             }
             Switch::Checking { to, at } => {
@@ -417,7 +440,7 @@ impl Feature for Story {
         }
         let in_vehicle = f.me_state.is_some_and(|s| s.vehicle.is_some());
         let dead = f.me_state.is_some_and(|s| s.dead);
-        let safe = may_switch(mine, f.local_scene, in_vehicle, f.downed, dead);
+        let safe = may_switch(mine, f.local_scene, in_vehicle, f.downed, dead, crate::missions::in_mission());
         if self.wanted {
             self.wanted = false;
             match (self.switch, safe) {
@@ -541,12 +564,13 @@ mod tests {
 
     #[test]
     fn switching_is_never_offered_when_unsafe() {
-        assert_eq!(may_switch(Some(Role::Jason), false, false, false, false), Ok(Role::Lucia));
-        assert!(may_switch(None, false, false, false, false).is_err());
-        assert!(may_switch(Some(Role::Jason), true, false, false, false).is_err());
-        assert!(may_switch(Some(Role::Jason), false, true, false, false).is_err());
-        assert!(may_switch(Some(Role::Jason), false, false, true, false).is_err());
-        assert!(may_switch(Some(Role::Jason), false, false, false, true).is_err());
+        assert_eq!(may_switch(Some(Role::Jason), false, false, false, false, false), Ok(Role::Lucia));
+        assert!(may_switch(None, false, false, false, false, false).is_err());
+        assert!(may_switch(Some(Role::Jason), true, false, false, false, false).is_err());
+        assert!(may_switch(Some(Role::Jason), false, true, false, false, false).is_err());
+        assert!(may_switch(Some(Role::Jason), false, false, true, false, false).is_err());
+        assert!(may_switch(Some(Role::Jason), false, false, false, true, false).is_err());
+        assert!(may_switch(Some(Role::Jason), false, false, false, false, true).is_err());
     }
 
     #[test]

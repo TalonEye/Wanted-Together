@@ -236,7 +236,7 @@ All of this builds and passes its tests. When this list was written nobody had c
 - names over heads on screen, and blip labels;
 - the spectator camera (`CREATE_CAMERA`, `ATTACH_CAM_TO_ENTITY`, `RENDER_SCRIPT_CAMS` and others). If anything fails, spectating turns itself off for the game run. If your view is ever stuck, **Reset my player** switches the camera off;
 - ammo and weapon gifts (`GET_PED_AMMO_BY_TYPE`, `SET_PED_AMMO_BY_TYPE`, the weapon descriptor's ammo count);
-- the character switch (`SET_PLAYER_MODEL`): its arguments are a guess, so save first;
+- the character switch (`CHANGE_PLAYER_PED`, 0x0ab768c90340657c): its name and arguments are read from the game's scripts, so save first;
 - the pause and loading checks (`GET_IS_LOADING_SCREEN_ACTIVE`, `IS_SCREEN_FADED_OUT`, `IS_PLAYER_SWITCH_IN_PROGRESS`);
 - the driver swap's seat moves and `SET_VEHICLE_EXCLUSIVE_DRIVER` being cleared;
 - parts of the mod's own host on VODKA (`host/`), which replaced ViceHook after 0.4.2. Tried on 2026-12-23 with `test.ps1 -Auto` and `-AutoGuest`, no other mod loaded: both sides pass, and F1, the arrow keys and the drawing of the menu work. Still to try: a controller, typing in the menu, riding in the partner's car, running beside ViceHook, and a real partner. `host.log` says how far it got;

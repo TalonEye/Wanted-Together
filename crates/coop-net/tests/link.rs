@@ -646,6 +646,26 @@ fn mission_starts_ends_and_blips_go_from_the_host_to_the_guest() {
 }
 
 #[test]
+fn a_mission_step_is_taken_from_the_host_only_and_only_if_it_can_be_real() {
+    let at_window = [-6859.32, 170.88, 18.98];
+    let (host, guest) = connected();
+    assert!(host.send_step(0x5ec5_1e5b, 1, 2, at_window));
+    assert!(until(|| guest.events().contains(&Event::Step { script: 0x5ec5_1e5b, spot: 1, action: 2, pos: at_window })));
+    assert!(!host.send_step(0x5ec5_1e5b, 1, 2, [f32::NAN, 0.0, 0.0]), "no such place");
+    assert!(!host.send_step(0, 1, 2, at_window), "no mission");
+    assert!(!guest.send_step(0x5ec5_1e5b, 1, 2, at_window), "a guest sends none");
+
+    // A guest that sends one all the same is not listened to.
+    let host = Session::host_with(0, me("Hana", Role::Jason, ""), quick()).unwrap();
+    let raw = crashed_guest(host.port());
+    assert!(until(|| host.view().status == Status::Connected));
+    host.events();
+    raw.send_to(&encode(&Msg::Step { id: 1, script: 0x5ec5_1e5b, spot: 1, action: 2, pos: at_window }), at(host.port())).unwrap();
+    assert!(until(|| host.trace().iter().any(|l| l.contains("ignored a step from the guest"))));
+    assert!(!host.events().iter().any(|e| matches!(e, Event::Step { .. })));
+}
+
+#[test]
 fn props_booms_and_collections_go_to_the_right_side_once() {
     use coop_net::{Boom, Prop, prop};
     let (host, guest) = connected();

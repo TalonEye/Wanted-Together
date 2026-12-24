@@ -7,6 +7,7 @@
 //! hooked in front of that, so both run.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -51,6 +52,10 @@ fn movable(c: &[u8]) -> Option<usize> {
         [0xc5, 0xf8, 0x29, m, 0x24, ..] if m & 0xc7 == 0x84 => Some(9),
         // cmp dword [rcx + 10h], 0
         [0x83, 0x79, 0x10, 0x00, ..] => Some(4),
+        // mov r64, [r64]: no displacement, no SIB byte, not rip-relative
+        // (the methods of the game's script objects start by reading the
+        // object out of the call's first cell).
+        [0x48..=0x4f, 0x8b, m, ..] if m & 0xc0 == 0 && m & 7 != 4 && m & 7 != 5 => Some(3),
         _ => None,
     }
 }
@@ -146,12 +151,36 @@ pub unsafe fn hook(target: usize, to: usize, with: Option<usize>, ready: impl Fn
     let mut jump = [0xe9, 0, 0, 0, 0];
     jump[1..].copy_from_slice(&by.to_le_bytes());
     ready(slot + ORIGINAL_AT);
-    write_code(target, &jump)
+    let waits = TOGETHER.with_borrow_mut(|t| {
+        let Some(t) = t.as_mut() else { return false };
+        t.push((target, jump));
+        true
+    });
+    if waits { Ok(()) } else { write_code(&[(target, jump)]) }
 }
 
-/// Writes `new` over the code at `at` with every other thread paused, none
-/// of them in the middle of those bytes.
-fn write_code(at: usize, new: &[u8; JUMP]) -> Result<(), String> {
+thread_local! {
+    /// The jumps to be written at once, while [`together`] runs.
+    static TOGETHER: RefCell<Option<Vec<(usize, [u8; JUMP])>>> = const { RefCell::new(None) };
+}
+
+/// Runs `hooks`, which hooks many functions, with one pause of the game's
+/// threads for all of them: a pause for each took 5 s for 144
+/// (2026-12-24). None of them works before this returns, and no function
+/// may come twice.
+pub fn together<R>(hooks: impl FnOnce() -> R) -> Result<R, String> {
+    TOGETHER.set(Some(Vec::new()));
+    let r = hooks();
+    let jumps = TOGETHER.take().unwrap_or_default();
+    if !jumps.is_empty() {
+        write_code(&jumps)?;
+    }
+    Ok(r)
+}
+
+/// Writes each of `jumps` over the code at its place, with every other
+/// thread paused and none of them in the middle of those bytes.
+fn write_code(jumps: &[(usize, [u8; JUMP])]) -> Result<(), String> {
     const TRIES: usize = 50;
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _one = super::lock(&ONE_AT_A_TIME);
@@ -167,11 +196,11 @@ fn write_code(at: usize, new: &[u8; JUMP]) -> Result<(), String> {
         let busy = threads.iter().any(|&t| {
             // SAFETY: a paused thread's context, into a struct of its size.
             let got = unsafe { GetThreadContext(t, &mut context) } != 0;
-            got && (at + 1..at + JUMP).contains(&context.rip())
+            got && jumps.iter().any(|(at, _)| (at + 1..at + JUMP).contains(&context.rip()))
         });
-        let mut ok = false;
+        let mut ok = !busy;
         let mut old = 0;
-        if !busy {
+        for &(at, new) in jumps.iter().filter(|_| !busy) {
             // SAFETY: code of a loaded module, made writable for the write
             // and put back as it was.
             unsafe {
@@ -179,7 +208,8 @@ fn write_code(at: usize, new: &[u8; JUMP]) -> Result<(), String> {
                     std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, JUMP);
                     VirtualProtect(at as *mut c_void, JUMP, old, &mut old);
                     FlushInstructionCache(GetCurrentProcess(), at as *const c_void, JUMP);
-                    ok = true;
+                } else {
+                    ok = false;
                 }
             }
         }
@@ -382,5 +412,20 @@ mod tests {
         assert_eq!(unsafe { IsThreadAFiber() }, 0);
         // SAFETY: nothing of that name to replace.
         assert!(!unsafe { replace_import(exe, "kernel32.dll", "NoSuchThing", 1, |_| ()) });
+    }
+
+    #[test]
+    fn a_script_object_method_starts_with_a_read_through_its_first_argument() {
+        // sub rsp, 28h; mov rax, [rcx]; mov rcx, [rip + ...]
+        let load = [0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x01, 0x48, 0x8b, 0x0d, 0x1a, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(steal(&load), Some(Start::Copy(7)));
+        // sub rsp, 28h; mov r8, [rcx]
+        let mut hash = load;
+        hash[4..7].copy_from_slice(&[0x4c, 0x8b, 0x01]);
+        assert_eq!(steal(&hash), Some(Start::Copy(7)));
+        // A rip-relative read first is not moved: it would read elsewhere.
+        let mut rip = load;
+        rip[..7].copy_from_slice(&[0x48, 0x8b, 0x0d, 0x1a, 0x29, 0, 0]);
+        assert_eq!(steal(&rip), None);
     }
 }

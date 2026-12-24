@@ -623,6 +623,9 @@ pub struct Doors {
     // The host.
     known: HashMap<u64, HostDoor>,
     not_doors: HashSet<Guid>,
+    /// Listed, and no objects at all: not asked again, so that the next
+    /// look gets to the others.
+    not_objects: HashSet<Guid>,
     listing: Option<Listing>,
     /// Doors given back at a ratio, read once more a little later.
     returned: Vec<(u64, f32, Instant)>,
@@ -872,9 +875,16 @@ impl Doors {
         if self.not_doors.len() > NOT_DOORS_CAP {
             self.not_doors.clear();
         }
+        if self.not_objects.len() > NOT_DOORS_CAP {
+            self.not_objects.clear();
+        }
         let mut objects = 0usize;
         let mut probes = 0usize;
+        let mut all_seen = true;
         for g in listed {
+            if self.not_objects.contains(&g) {
+                continue;
+            }
             if self.not_doors.contains(&g) {
                 objects += 1;
                 continue;
@@ -885,12 +895,14 @@ impl Doors {
                 continue;
             }
             if probes >= PROBES_PER_SCAN {
+                all_seen = false;
                 break;
             }
             probes += 1;
             let obj = call(m, n::IS_ENTITY_AN_OBJECT, "IS_ENTITY_AN_OBJECT", &Args::new().guid(g)).map(Result4::bool);
             self.checks.first(Nat::AnObject, || format!("{obj:?}"));
             if obj != Some(true) {
+                self.not_objects.insert(g);
                 continue;
             }
             objects += 1;
@@ -927,7 +939,7 @@ impl Doors {
             dlog!(Debug, "doors", "a door: object {g} ({model:016x}) at {}, handle {handle:#x}, ratio {ratio:.2}", crate::debug::a3(pos));
             self.known.insert(handle, HostDoor { handle, entity: g, seen: now, model, pos, ratio, locked: false, open_since: None });
         }
-        if items > 0 && objects == 0 {
+        if items > 0 && objects == 0 && all_seen {
             self.no_objects += 1;
             if self.no_objects >= NO_OBJECTS {
                 self.give_up(m, format!("{NO_OBJECTS} listings in a row had items but no object"));
@@ -1000,6 +1012,7 @@ impl Doors {
         self.sample_at = 0;
         self.known.clear();
         self.not_doors.clear();
+        self.not_objects.clear();
         self.sent_round = None;
         self.last_send = None;
         self.no_objects = 0;

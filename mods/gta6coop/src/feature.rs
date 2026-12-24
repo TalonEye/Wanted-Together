@@ -48,6 +48,9 @@ pub struct Frame<'a> {
     /// The rules in play (the host's).
     #[allow(dead_code)]
     pub rules: Rules,
+    /// This player agreed, in their own game, to be put where the host's
+    /// story has them (`samelead`). What the partner sends cannot say so.
+    pub joins: bool,
     /// The interact key went down this frame (also revive and ride: take it
     /// only for a prompt you are showing).
     pub interact: bool,
@@ -160,10 +163,16 @@ pub struct Features {
     pub objects: crate::objects::Objects,
     pub doors: crate::doors::Doors,
     pub probe: crate::probe::Probe,
+    pub sound: crate::soundwatch::SoundWatch,
+    pub puppet: crate::puppet::Puppet,
+    pub scenes: crate::scenewatch::SceneWatch,
+    pub scenewait: crate::scenewait::SceneWait,
+    pub samelead: crate::samelead::SameLead,
+    pub steps: crate::steps::Steps,
 }
 
 impl Features {
-    pub fn all(&mut self) -> [&mut dyn Feature; 15] {
+    pub fn all(&mut self) -> [&mut dyn Feature; 21] {
         [
             &mut self.together,
             &mut self.spectate,
@@ -180,10 +189,16 @@ impl Features {
             &mut self.objects,
             &mut self.doors,
             &mut self.probe,
+            &mut self.sound,
+            &mut self.puppet,
+            &mut self.scenes,
+            &mut self.scenewait,
+            &mut self.samelead,
+            &mut self.steps,
         ]
     }
 
-    pub fn all_ref(&self) -> [&dyn Feature; 15] {
+    pub fn all_ref(&self) -> [&dyn Feature; 21] {
         [
             &self.together,
             &self.spectate,
@@ -200,6 +215,12 @@ impl Features {
             &self.objects,
             &self.doors,
             &self.probe,
+            &self.sound,
+            &self.puppet,
+            &self.scenes,
+            &self.scenewait,
+            &self.samelead,
+            &self.steps,
         ]
     }
 }

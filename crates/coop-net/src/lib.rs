@@ -130,7 +130,14 @@ pub const LINES: &[&str] = &["Wait for me", "Follow me", "Need help!", "Go, go, 
 #[serde(tag = "k", rename_all = "snake_case")]
 pub enum Ask {
     /// "Come to me": the receiver is moved to `pos` if they say yes.
-    BringYou { pos: [f32; 3] },
+    /// `story`: the sender is putting the receiver in the story's own ped
+    /// of their character, which stands at `pos`; a receiver that knows
+    /// the field says yes by itself. Absent from older senders: false.
+    BringYou {
+        pos: [f32; 3],
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        story: bool,
+    },
     /// The sender, riding in the receiver's car, asks to drive it.
     TakeWheel,
 }
@@ -187,7 +194,7 @@ impl Test {
 impl Ask {
     pub fn is_sane(&self) -> bool {
         match self {
-            Ask::BringYou { pos } => pos.iter().all(|c| c.is_finite() && c.abs() < 100_000.0),
+            Ask::BringYou { pos, .. } => pos.iter().all(|c| c.is_finite() && c.abs() < 100_000.0),
             Ask::TakeWheel => true,
         }
     }
@@ -288,6 +295,30 @@ pub struct Vehicle {
     pub siren: bool,
 }
 
+/// What the host's story is doing with its own ped of the guest's character
+/// ([`PlayerState::story`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum StoryPed {
+    /// The guest is that ped.
+    Theirs { at: [f32; 3] },
+    /// The same, and the story wants it at `to`.
+    Wanted { at: [f32; 3], to: [f32; 3] },
+    /// The same, and it is to stay with the host.
+    Stay { at: [f32; 3] },
+    /// The same, and it is to fight.
+    Fight { at: [f32; 3] },
+    /// The story has it do something of its own.
+    Acts { at: [f32; 3] },
+    /// The story has it sit in the host's car: the guest belongs there.
+    Rides { at: [f32; 3], seat: i8 },
+    /// The story has it on foot: the guest is to get out.
+    Out { at: [f32; 3] },
+    /// From a newer version.
+    #[serde(other)]
+    Other,
+}
+
 /// One player's state, as sampled by their own game.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct PlayerState {
@@ -334,6 +365,9 @@ pub struct PlayerState {
     /// Armour, 0 unread.
     #[serde(default)]
     pub armour: i32,
+    /// From the host, while its story has a ped of the guest's character.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story: Option<StoryPed>,
 }
 
 impl PlayerState {
@@ -352,6 +386,11 @@ impl PlayerState {
             })
             && self.aim.as_ref().is_none_or(|a| ok(a, 100_000.0))
             && self.waypoint.as_ref().is_none_or(|w| ok(w, 100_000.0))
+            && self.story.as_ref().is_none_or(|s| match s {
+                StoryPed::Theirs { at } | StoryPed::Fight { at } | StoryPed::Stay { at } | StoryPed::Acts { at } | StoryPed::Rides { at, .. } | StoryPed::Out { at } => ok(at, 100_000.0),
+                StoryPed::Wanted { at, to } => ok(at, 100_000.0) && ok(to, 100_000.0),
+                StoryPed::Other => true,
+            })
             && (-100_000..=100_000).contains(&self.health)
             && (0..=100_000).contains(&self.max_health)
             && self.wanted <= 10
@@ -687,6 +726,11 @@ pub struct Boom {
 
 /// The highest explosion type taken; anything above is someone's bug.
 pub const MAX_BOOM_KIND: i32 = 255;
+
+/// Whether a [`Msg::Step`] can be real.
+pub fn sane_step(script: u32, pos: [f32; 3]) -> bool {
+    script != 0 && pos.iter().all(|c| c.is_finite() && c.abs() < 100_000.0)
+}
 
 impl Boom {
     pub fn is_sane(&self) -> bool {
@@ -1036,6 +1080,16 @@ pub enum Msg {
         #[serde(default)]
         reason: String,
     },
+    /// Host to guest: the host's player did `action` (its name's hash) at the
+    /// spot named `spot`, at `pos`, for mission `script`. A guest whose game
+    /// runs that mission tells its script the same.
+    Step {
+        id: u32,
+        script: u32,
+        spot: u32,
+        action: u32,
+        pos: [f32; 3],
+    },
     /// Host to guest about once a second while a mission runs: the mission
     /// entities among the host's [`Msg::Ents`] that have a blip on the
     /// host's map. The whole list each time: an entity left out has none.
@@ -1149,6 +1203,7 @@ mod tests {
             waypoint: Some([-1000.5, 2000.25, 30.0]),
             activity: activity::MISSION,
             armour: 50,
+            story: Some(StoryPed::Wanted { at: [1.0, 2.0, 3.0], to: [4.0, 5.0, 6.0] }),
         };
         for msg in [
             Msg::Hello {
@@ -1216,6 +1271,7 @@ mod tests {
                 id: 7,
                 ask: Ask::BringYou {
                     pos: [1.0, 2.0, 3.0],
+                    story: false,
                 },
             },
             Msg::Ask {
@@ -1302,6 +1358,7 @@ mod tests {
             Msg::MissionStart { id: 19, script: u32::MAX, name: "\u{e9}".repeat(MAX_MISSION_NAME), wall: u64::MAX },
             Msg::MissionEnd { id: 20, script: u32::MAX, outcome: Outcome::Failed, reason: "\u{e9}".repeat(MAX_MISSION_REASON) },
             Msg::MissionEnd { id: 21, script: 1, outcome: Outcome::Passed, reason: String::new() },
+            Msg::Step { id: 21, script: u32::MAX, spot: u32::MAX, action: 0, pos: [-6859.32, 170.88, 18.98] },
             Msg::MissionBlips { round: u32::MAX, blips: vec![MissionBlip { ent: u16::MAX, sprite: u32::MAX }; MAX_MISSION_BLIPS] },
             Msg::LogPart { id: 4, part: 341, parts: 342, name: "coop-20261217-142648.log".into(), data: b64_encode(&[b'x'; LOG_CHUNK]) },
             Msg::Props { round: 3, props: vec![busy_prop(1), Prop { id: 2, kind: prop::PROP, model: 9, ..Prop::default() }] },
@@ -1681,5 +1738,15 @@ mod tests {
         let old_world = br#"{"t":"world","world":{"hour":1,"minute":2,"second":3}}"#;
         let Some(Msg::World { world }) = decode(old_world) else { panic!() };
         assert_eq!(world.rules, Rules::default());
+    }
+
+    #[test]
+    fn a_bring_without_the_story_mark_reads_as_a_plain_one_and_is_sent_as_before() {
+        let old = r#"{"k":"bring_you","pos":[1.0,2.0,3.0]}"#;
+        let ask: Ask = serde_json::from_str(old).unwrap();
+        assert_eq!(ask, Ask::BringYou { pos: [1.0, 2.0, 3.0], story: false });
+        assert_eq!(serde_json::to_string(&ask).unwrap(), old);
+        let marked = serde_json::to_string(&Ask::BringYou { pos: [1.0, 2.0, 3.0], story: true }).unwrap();
+        assert!(marked.contains(r#""story":true"#), "{marked}");
     }
 }

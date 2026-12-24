@@ -18,6 +18,7 @@
 mod asked;
 mod autotest;
 mod phoneprobe;
+mod cmdfile;
 mod commands;
 mod companion;
 mod crowd;
@@ -35,7 +36,9 @@ mod mission_sync;
 mod missions;
 mod moves;
 mod objects;
+mod orders;
 mod gamepad;
+mod ownpart;
 mod phone;
 mod probe;
 mod raster;
@@ -46,7 +49,14 @@ mod selftest;
 mod settings;
 mod share;
 mod signals;
+mod puppet;
+mod soundwatch;
+mod samelead;
+mod leadped;
+mod scenewait;
+mod scenewatch;
 mod spectate;
+mod steps;
 mod story;
 mod summary;
 mod sync;
@@ -366,6 +376,7 @@ fn tick(m: &Mod, menu: &mut Menu, typing: &mut Option<Typing>) {
         }
         frame(m, c);
         auto_frame(m, c);
+        c.auto_wants.extend(cmdfile::take().into_iter().map(autotest::Want::Command));
         for want in std::mem::take(&mut c.auto_wants) {
             match want {
                 autotest::Want::Host => actions.push(Action::Host { port: None, code: None }),
@@ -567,13 +578,13 @@ fn frame(m: &Mod, c: &mut Coop) {
     let local_scene = world::watching_scene(m);
     c.local_scene = local_scene;
 
-    // Which protagonist this game plays: chosen, or read from its model.
+    // Which protagonist this game plays: read from its model, else chosen.
     if c.last_role_check.is_none_or(|t| t.elapsed() >= ROLE_EVERY) {
         c.last_role_check = Some(Instant::now());
         let from_model = me.and_then(|p| world::model_of(m, p)).and_then(sync::role_of_model);
-        let role = c.settings.role.or(from_model);
+        let role = from_model.or(c.settings.role);
         if role != c.role {
-            dlog!(Info, "state", "playing {:?} now ({})", role, if c.settings.role.is_some() { "chosen" } else { "from the player's model" });
+            dlog!(Info, "state", "playing {:?} now ({})", role, if from_model.is_some() { "from the player's model" } else { "chosen" });
             c.role = role;
             if let Some(s) = &c.session {
                 s.set_role(role);
@@ -602,6 +613,9 @@ fn frame(m: &Mod, c: &mut Coop) {
             && c.team.downed()
         {
             s.flags |= flags::DOWNED;
+        }
+        if let Some(s) = c.me_state.as_mut() {
+            s.story = c.features.companion.story_ped();
         }
         note_changes("me", &mut c.me_seen, c.me_state.as_ref().map(Seen::of));
         sent_now = true;
@@ -693,6 +707,7 @@ fn frame(m: &Mod, c: &mut Coop) {
             | Event::SaveDone { .. }
             | Event::MissionStarted { .. }
             | Event::MissionEnded { .. }
+            | Event::Step { .. }
             | Event::LogReceived { .. }
             | Event::Boom(_)
             | Event::Collected { .. }
@@ -803,7 +818,11 @@ fn frame(m: &Mod, c: &mut Coop) {
 
     if let Some(p) = partner {
         c.partner.set_round_trip(session.stats().rtt_avg_ms);
-        c.partner.stand_aside = c.features.companion.taken_ped().is_some();
+        c.partner.stand_aside = c.features.companion.stand_aside();
+        c.partner.leads = c.features.samelead.telling();
+        c.partner.lead_acts = c.features.samelead.acts(m, c.partner.ped());
+        c.partner.own_lead = c.features.samelead.body();
+        c.partner.story_ped = c.features.companion.taken_ped();
         c.partner.step(m, me, p.state.as_ref(), p.state_age, p.role, local_scene, rules);
         for (amount, weapon) in c.partner.hits.drain(..) {
             let sent = session.send_hit(amount, weapon);
@@ -827,6 +846,14 @@ fn frame(m: &Mod, c: &mut Coop) {
     let mut prompt = c.team.step(m, session, &ctx);
     let companion = c.features.companion.taken_ped();
     // The crowd's mission entities, for their blips (mission_sync.rs).
+    c.features.companion.enemies_shown = c.features.crowd.sharing();
+    let same = !view.hosting && c.features.mission_sync.same_as_host();
+    if same != c.features.crowd.same_mission {
+        c.features.crowd.same_mission = same;
+        missions::set_both(same);
+        dlog!(Info, "mission", "{}", if same { "both games run this mission: the host's people of it are not copied here" } else { "the host's mission does not run here: its people are copied" });
+    }
+    c.features.samelead.host_mission = c.features.mission_sync.host_mission().filter(|_| !view.hosting);
     let mission_ents = c.features.crowd.mission_ents(view.hosting);
     c.features.mission_sync.feed(view.hosting, mission_ents);
     if let Some(p) = partner {
@@ -843,6 +870,7 @@ fn frame(m: &Mod, c: &mut Coop) {
             companion,
             downed: c.team.downed(),
             rules,
+            joins: c.features.samelead.joins(view.hosting),
             // The team's revive or ride prompt, when shown, has the key.
             interact: ctx.interact && prompt.is_none(),
             settings: &c.settings,

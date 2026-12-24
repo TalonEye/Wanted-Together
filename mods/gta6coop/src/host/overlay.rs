@@ -21,6 +21,8 @@ pub enum Look {
     Drawing { size: [f32; 2], ops: Vec<Op> },
     /// A line of text, on a dark box or with a shadow.
     Text { text: String, size: f32, colour: u32, boxed: bool },
+    /// Words in their own colours, one after the other, with a shadow.
+    Line { spans: Vec<(String, u32)>, size: f32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +97,22 @@ fn draw(look: &Look, w: f32, h: f32) -> Canvas {
                 c.text(font, text, pad + off, pad + off, size, 0x0000_00C0, 0);
             }
             c.text(font, text, pad, pad, size, *colour, 0);
+            c
+        }
+        Look::Line { spans, size } => {
+            let size = size * h;
+            let Some(font) = raster::regular() else { return Canvas::clear(1, 1) };
+            let wide = |t: &str| font.width(t) * size / f32::from(font.em);
+            let pad = size * 0.25;
+            let all: f32 = spans.iter().map(|(t, _)| wide(t)).sum();
+            let mut c = Canvas::clear(whole(all + 2.0 * pad), whole(size + 2.0 * pad));
+            let off = (size * 0.07).max(1.0);
+            let mut x = pad;
+            for (t, colour) in spans {
+                c.text(font, t, x + off, pad + off, size, 0x0000_00C0, 0);
+                c.text(font, t, x, pad, size, *colour, 0);
+                x += wide(t);
+            }
             c
         }
     }
@@ -249,7 +267,7 @@ impl Shown {
         let width = self.drawn.as_ref().map_or(0, |d| d.2);
         let left = match card.look {
             Look::Drawing { .. } => 0,
-            Look::Text { .. } => width / 2,
+            Look::Text { .. } | Look::Line { .. } => width / 2,
         };
         let at = Point { x: game_at.x + (card.at[0] * game[0]) as i32 - left, y: game_at.y + (card.at[1] * game[1]) as i32 };
         if let Some(c) = fresh
